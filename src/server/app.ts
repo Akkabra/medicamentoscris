@@ -1,5 +1,6 @@
 import express from 'express';
 import { and, eq } from 'drizzle-orm';
+import { ensureExternalSchemaReady } from '../db/ensure-schema.ts';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
@@ -44,6 +45,17 @@ export function createApp() {
   // Health check (no DB probe)
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'cris-control-medicamentos' });
+  });
+
+  // Auto-create tables on external PostgreSQL (e.g. Neon on Vercel) if not yet initialized
+  app.use('/api', async (_req, res, next) => {
+    try {
+      await ensureExternalSchemaReady();
+      next();
+    } catch (error) {
+      console.error('Error initializing external PostgreSQL schema:', error);
+      res.status(500).json({ error: 'No se pudo inicializar la base de datos.' });
+    }
   });
 
   // Cron endpoint for serverless platforms (Vercel Cron / external scheduler)

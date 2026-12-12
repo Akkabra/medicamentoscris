@@ -110,7 +110,8 @@ export default function App() {
     try {
       const meRes = await authFetch('/api/me');
       if (!meRes.ok) {
-        throw new Error('No se pudo cargar tu sesión.');
+        const errBody = (await meRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || `Error del servidor (${meRes.status}).`);
       }
       const meData = (await meRes.json()) as {
         profile: Profile;
@@ -131,13 +132,14 @@ export default function App() {
         setSnapshot(null);
       }
       setLoadError(null);
-    } catch {
+    } catch (err: unknown) {
       const cached = loadCachedSnapshot(firebaseUser.uid);
       if (cached) {
         setSnapshot(cached);
         setLoadError(null);
       } else {
-        setLoadError('No pudimos conectar con el servidor. Verifica tu internet.');
+        const msg = err instanceof Error ? err.message : '';
+        setLoadError(msg || 'No pudimos conectar con el servidor. Verifica tu internet.');
       }
     } finally {
       setLoadingApp(false);
@@ -388,10 +390,8 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden sm:block">
-              <PWAInstallButton compact />
-            </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <PWAInstallButton compact />
             <button
               type="button"
               onClick={() => setActiveTab('ajustes')}
