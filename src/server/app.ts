@@ -30,7 +30,7 @@ import {
   runReminderTick,
   sendWebPushToProfile,
 } from './push.ts';
-import { broadcastToFamily, getOnlineCaregivers } from './realtime.ts';
+import { broadcastToFamily, getOnlineCaregivers } from './realtime-hub.ts';
 import {
   addDaysToDateStr,
   getDatePartsInTimeZone,
@@ -1198,6 +1198,12 @@ export function createApp() {
       console.error('Error in POST /api/push/test:', error);
       res.status(500).json({ error: 'No se pudo enviar la notificación de prueba.' });
     }
+  });
+
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled Express error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Error interno en el servidor.' });
   });
 
   return app;

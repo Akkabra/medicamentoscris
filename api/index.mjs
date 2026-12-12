@@ -6,7 +6,7 @@ var __export = (target, all) => {
 
 // src/server/app.ts
 import express from "express";
-import { and as and3, eq as eq5 } from "drizzle-orm";
+import { and as and3, eq as eq4 } from "drizzle-orm";
 
 // src/db/index.ts
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -252,15 +252,24 @@ var createPool = () => {
         connectionTimeoutMillis: 15e3
       });
     } else {
-      global._postgresPool = new Pool({
-        host: process.env["POSTGRES_HOST"] || process.env["PGHOST"],
-        user: process.env["POSTGRES_USER"] || process.env["PGUSER"],
-        password: process.env["POSTGRES_PASSWORD"] || process.env["PGPASSWORD"],
-        database: process.env["POSTGRES_DATABASE"] || process.env["PGDATABASE"],
-        ssl: { rejectUnauthorized: false },
-        max: 5,
-        connectionTimeoutMillis: 15e3
-      });
+      const host = process.env["POSTGRES_HOST"] || process.env["PGHOST"];
+      const connectionString = process.env["POSTGRES_URL"] || process.env["POSTGRES_PRISMA_URL"] || process.env["DATABASE_URL"];
+      global._postgresPool = new Pool(
+        host ? {
+          host,
+          user: process.env["POSTGRES_USER"] || process.env["PGUSER"],
+          password: process.env["POSTGRES_PASSWORD"] || process.env["PGPASSWORD"],
+          database: process.env["POSTGRES_DATABASE"] || process.env["PGDATABASE"],
+          ssl: { rejectUnauthorized: false },
+          max: 5,
+          connectionTimeoutMillis: 15e3
+        } : {
+          connectionString,
+          ssl: { rejectUnauthorized: false },
+          max: 5,
+          connectionTimeoutMillis: 15e3
+        }
+      );
     }
     global._postgresPool.on("error", (err) => {
       console.error("Unexpected error on idle SQL pool client:", err);
@@ -452,8 +461,7 @@ async function ensureExternalSchemaReady() {
 }
 
 // src/lib/firebase-admin.ts
-import { initializeApp, getApps, getApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import crypto from "node:crypto";
 
 // firebase-applet-config.json
 var firebase_applet_config_default = {
@@ -469,10 +477,101 @@ var firebase_applet_config_default = {
 };
 
 // src/lib/firebase-admin.ts
-var adminApp = getApps().length ? getApp() : initializeApp({
-  projectId: firebase_applet_config_default.projectId
-});
-var adminAuth = getAuth(adminApp);
+var FIREBASE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var cachedCerts = null;
+var cachedCertsExpiresAt = 0;
+async function fetchGoogleCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedCerts && now < cachedCertsExpiresAt) {
+    return cachedCerts;
+  }
+  const res = await fetch(FIREBASE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error(`No se pudieron obtener los certificados de Firebase (${res.status}).`);
+  }
+  const certs = await res.json();
+  const cacheControl = res.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  cachedCerts = certs;
+  cachedCertsExpiresAt = now + Math.max(60, maxAgeSec) * 1e3;
+  return certs;
+}
+function decodeBase64UrlJson(segment) {
+  const raw = Buffer.from(segment, "base64url").toString("utf8");
+  return JSON.parse(raw);
+}
+async function verifyFirebaseIdToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Token JWT mal formado.");
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  if (!headerB64 || !payloadB64 || !signatureB64) {
+    throw new Error("Token JWT incompleto.");
+  }
+  const header = decodeBase64UrlJson(headerB64);
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw new Error("Algoritmo o identificador de clave JWT inv\xE1lido.");
+  }
+  let certs = await fetchGoogleCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await fetchGoogleCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw new Error("Certificado p\xFAblico de Firebase no encontrado para este token.");
+  }
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signature = Buffer.from(signatureB64, "base64url");
+  const validSignature = verifier.verify(certPem, signature);
+  if (!validSignature) {
+    throw new Error("Firma del token de Firebase inv\xE1lida.");
+  }
+  const payload = decodeBase64UrlJson(payloadB64);
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const projectId = firebase_applet_config_default.projectId;
+  const expectedIssuer = `https://securetoken.google.com/${projectId}`;
+  const exp = Number(payload["exp"]);
+  const iat = Number(payload["iat"]);
+  const authTime = payload["auth_time"] !== void 0 ? Number(payload["auth_time"]) : void 0;
+  const aud = payload["aud"];
+  const iss = payload["iss"];
+  const sub = payload["sub"];
+  if (!Number.isFinite(exp) || exp <= nowSec) {
+    throw new Error("El token de sesi\xF3n ha expirado.");
+  }
+  if (!Number.isFinite(iat) || iat > nowSec + 300) {
+    throw new Error("Fecha de emisi\xF3n del token inv\xE1lida.");
+  }
+  if (authTime !== void 0 && (!Number.isFinite(authTime) || authTime > nowSec + 300)) {
+    throw new Error("Fecha de autenticaci\xF3n del token inv\xE1lida.");
+  }
+  if (aud !== projectId) {
+    throw new Error("El token no corresponde a este proyecto.");
+  }
+  if (iss !== expectedIssuer) {
+    throw new Error("Emisor del token inv\xE1lido.");
+  }
+  if (typeof sub !== "string" || !sub || sub.length > 128) {
+    throw new Error("Identificador de usuario inv\xE1lido en el token.");
+  }
+  return {
+    ...payload,
+    uid: sub,
+    sub,
+    aud,
+    iss,
+    exp,
+    iat
+  };
+}
+var adminAuth = {
+  verifyIdToken: verifyFirebaseIdToken
+};
 
 // src/middleware/auth.ts
 var requireAuth = async (req, res, next) => {
@@ -496,8 +595,7 @@ var requireAuth = async (req, res, next) => {
 };
 
 // src/server/crypto.ts
-import crypto from "crypto";
-import * as webPush from "web-push";
+import crypto2 from "crypto";
 import { eq } from "drizzle-orm";
 var cachedSigningSecret = null;
 var cachedVapid = null;
@@ -514,7 +612,7 @@ async function getSigningSecret() {
     cachedSigningSecret = existing[0].value;
     return cachedSigningSecret;
   }
-  const generated = crypto.randomBytes(32).toString("hex");
+  const generated = crypto2.randomBytes(32).toString("hex");
   await db.insert(systemKeys).values({ key: "photo_signing_secret", value: generated }).onConflictDoNothing();
   const reloaded = await db.select().from(systemKeys).where(eq(systemKeys.key, "photo_signing_secret")).limit(1);
   cachedSigningSecret = reloaded[0]?.value ?? generated;
@@ -524,7 +622,7 @@ async function createSignedPhotoUrl(photoId, familyGroupId, ttlSeconds = 900) {
   const secret = await getSigningSecret();
   const exp = Math.floor(Date.now() / 1e3) + ttlSeconds;
   const payload = `${photoId}:${familyGroupId}:${exp}`;
-  const sig = crypto.createHmac("sha256", secret).update(payload).digest("hex");
+  const sig = crypto2.createHmac("sha256", secret).update(payload).digest("hex");
   return `/api/photos/${photoId}/view?fg=${familyGroupId}&exp=${exp}&sig=${sig}`;
 }
 async function verifySignedPhotoToken(photoId, familyGroupId, exp, sig) {
@@ -535,13 +633,13 @@ async function verifySignedPhotoToken(photoId, familyGroupId, exp, sig) {
     return false;
   }
   const secret = await getSigningSecret();
-  const expected = crypto.createHmac("sha256", secret).update(`${photoId}:${familyGroupId}:${exp}`).digest("hex");
+  const expected = crypto2.createHmac("sha256", secret).update(`${photoId}:${familyGroupId}:${exp}`).digest("hex");
   const sigBuf = Buffer.from(sig, "hex");
   const expBuf = Buffer.from(expected, "hex");
   if (sigBuf.length !== expBuf.length) {
     return false;
   }
-  return crypto.timingSafeEqual(sigBuf, expBuf);
+  return crypto2.timingSafeEqual(sigBuf, expBuf);
 }
 async function getVapidKeys() {
   const envPub = process.env["VAPID_PUBLIC_KEY"]?.trim();
@@ -559,6 +657,7 @@ async function getVapidKeys() {
     cachedVapid = parsed;
     return parsed;
   }
+  const webPush = await import("web-push");
   const generated = webPush.generateVAPIDKeys();
   const bundle = {
     publicKey: generated.publicKey,
@@ -572,7 +671,7 @@ async function getVapidKeys() {
 }
 
 // src/server/family-service.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 import { and, desc, eq as eq2 } from "drizzle-orm";
 
 // src/server/time.ts
@@ -688,7 +787,7 @@ async function getFamilyContextByUid(uid) {
 async function createFamilySpace(params) {
   const tz = params.timezone || "America/Bogota";
   const todayStr = params.treatmentStartDate || getDatePartsInTimeZone(/* @__PURE__ */ new Date(), tz).dateStr;
-  const inviteCode = crypto2.randomBytes(4).toString("hex").toUpperCase();
+  const inviteCode = crypto3.randomBytes(4).toString("hex").toUpperCase();
   return await db.transaction(async (tx) => {
     const [group] = await tx.insert(familyGroups).values({
       name: `Cuidado de ${params.childName.trim() || "Cristopher"}`,
@@ -869,7 +968,6 @@ async function getFullFamilySnapshot(familyGroupId, currentProfileId) {
 }
 
 // src/server/push.ts
-import * as webPush2 from "web-push";
 import { and as and2, eq as eq3 } from "drizzle-orm";
 function buildMedicationNotificationCopy(medName, dose, unit, isFollowup) {
   const lower = medName.toLowerCase();
@@ -913,13 +1011,14 @@ async function sendWebPushToProfile(profileId, payload, meta) {
       eq3(notificationSubscriptions.active, true)
     )
   );
+  const webPush = await import("web-push");
   const vapid = await getVapidKeys();
-  webPush2.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+  webPush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
   let sentCount = 0;
   let finalStatus = subs.length === 0 ? "no_subscription" : "failed";
   for (const sub of subs) {
     try {
-      await webPush2.sendNotification(
+      await webPush.sendNotification(
         sub.subscriptionData,
         JSON.stringify(payload)
       );
@@ -1064,16 +1163,15 @@ async function runReminderTick() {
   }
 }
 
-// src/server/realtime.ts
-import { WebSocketServer, WebSocket } from "ws";
-import { eq as eq4 } from "drizzle-orm";
+// src/server/realtime-hub.ts
+var WS_OPEN_STATE = 1;
 var familyRooms = /* @__PURE__ */ new Map();
 function getOnlineCaregivers(familyGroupId) {
   const room = familyRooms.get(familyGroupId);
   if (!room) return [];
   const seen = /* @__PURE__ */ new Map();
   for (const client of room) {
-    if (client.ws.readyState === WebSocket.OPEN) {
+    if (client.ws.readyState === WS_OPEN_STATE) {
       seen.set(client.profileId, {
         profileId: client.profileId,
         displayName: client.displayName,
@@ -1092,7 +1190,7 @@ function broadcastToFamily(familyGroupId, eventType, payload = {}) {
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   });
   for (const client of room) {
-    if (client.ws.readyState === WebSocket.OPEN) {
+    if (client.ws.readyState === WS_OPEN_STATE) {
       client.ws.send(serialized);
     }
   }
@@ -1316,7 +1414,7 @@ function createApp() {
         res.status(400).json({ error: "Identificador de medicamento inv\xE1lido." });
         return;
       }
-      const existingMedRows = await db.select().from(medications).where(and3(eq5(medications.id, medId), eq5(medications.childId, ctx.child.id))).limit(1);
+      const existingMedRows = await db.select().from(medications).where(and3(eq4(medications.id, medId), eq4(medications.childId, ctx.child.id))).limit(1);
       if (existingMedRows.length === 0) {
         res.status(404).json({ error: "Medicamento no encontrado en este espacio familiar." });
         return;
@@ -1351,9 +1449,9 @@ function createApp() {
           instructions: instructions !== void 0 ? instructions.trim() : currentMed.instructions,
           confirmedByParent: confirmedByParent !== void 0 ? Boolean(confirmedByParent) : currentMed.confirmedByParent,
           active: active !== void 0 ? Boolean(active) : currentMed.active
-        }).where(eq5(medications.id, medId));
+        }).where(eq4(medications.id, medId));
         if (validTimes && validTimes.length > 0) {
-          await tx.delete(medicationSchedules).where(eq5(medicationSchedules.medicationId, medId));
+          await tx.delete(medicationSchedules).where(eq4(medicationSchedules.medicationId, medId));
           await tx.insert(medicationSchedules).values(
             validTimes.map((t) => ({
               medicationId: medId,
@@ -1414,21 +1512,21 @@ function createApp() {
         res.status(400).json({ error: "Fecha programada inv\xE1lida." });
         return;
       }
-      const medRows = await db.select().from(medications).where(and3(eq5(medications.id, medicationId), eq5(medications.childId, ctx.child.id))).limit(1);
+      const medRows = await db.select().from(medications).where(and3(eq4(medications.id, medicationId), eq4(medications.childId, ctx.child.id))).limit(1);
       if (medRows.length === 0) {
         res.status(404).json({ error: "Medicamento no encontrado." });
         return;
       }
       const med = medRows[0];
       if (clientMutationId) {
-        const byMutation = await db.select().from(doseLogs).where(eq5(doseLogs.clientMutationId, clientMutationId)).limit(1);
+        const byMutation = await db.select().from(doseLogs).where(eq4(doseLogs.clientMutationId, clientMutationId)).limit(1);
         if (byMutation.length > 0) {
           const snapshot2 = await getFullFamilySnapshot(ctx.familyGroup.id, ctx.profile.id);
           res.json({ alreadyProcessed: true, doseLog: byMutation[0], snapshot: snapshot2 });
           return;
         }
       }
-      const existingSlot = await db.select().from(doseLogs).where(and3(eq5(doseLogs.medicationId, med.id), eq5(doseLogs.scheduledAt, scheduledDate))).limit(1);
+      const existingSlot = await db.select().from(doseLogs).where(and3(eq4(doseLogs.medicationId, med.id), eq4(doseLogs.scheduledAt, scheduledDate))).limit(1);
       if (existingSlot.length > 0) {
         const winner = existingSlot[0];
         res.status(409).json({
@@ -1499,14 +1597,14 @@ function createApp() {
         return;
       }
       const { careActivityId, completedAt, observations, photoBase64, photoMimeType, clientMutationId } = req.body;
-      const activityRows = careActivityId ? await db.select().from(careActivities).where(and3(eq5(careActivities.id, careActivityId), eq5(careActivities.childId, ctx.child.id))).limit(1) : await db.select().from(careActivities).where(eq5(careActivities.childId, ctx.child.id)).limit(1);
+      const activityRows = careActivityId ? await db.select().from(careActivities).where(and3(eq4(careActivities.id, careActivityId), eq4(careActivities.childId, ctx.child.id))).limit(1) : await db.select().from(careActivities).where(eq4(careActivities.childId, ctx.child.id)).limit(1);
       if (activityRows.length === 0) {
         res.status(404).json({ error: "Actividad de curaci\xF3n no encontrada." });
         return;
       }
       const activity = activityRows[0];
       if (clientMutationId) {
-        const existing = await db.select().from(careLogs).where(eq5(careLogs.clientMutationId, clientMutationId)).limit(1);
+        const existing = await db.select().from(careLogs).where(eq4(careLogs.clientMutationId, clientMutationId)).limit(1);
         if (existing.length > 0) {
           const snapshot2 = await getFullFamilySnapshot(ctx.familyGroup.id, ctx.profile.id);
           res.json({ alreadyProcessed: true, snapshot: snapshot2 });
@@ -1519,7 +1617,7 @@ function createApp() {
         ctx.familyGroup.timezone
       ).dateStr;
       const nextDueDate = addDaysToDateStr(completedDateStr, activity.frequencyDays);
-      const existingLogs = await db.select({ id: careLogs.id }).from(careLogs).where(eq5(careLogs.careActivityId, activity.id));
+      const existingLogs = await db.select({ id: careLogs.id }).from(careLogs).where(eq4(careLogs.careActivityId, activity.id));
       const cleaningNumber = existingLogs.length + 1;
       await db.transaction(async (tx) => {
         const [careLog] = await tx.insert(careLogs).values({
@@ -1534,7 +1632,7 @@ function createApp() {
         await tx.update(careActivities).set({
           lastCompletedAt: completedDate,
           nextDueDate
-        }).where(eq5(careActivities.id, activity.id));
+        }).where(eq4(careActivities.id, activity.id));
         await tx.insert(auditLogs).values({
           familyGroupId: ctx.familyGroup.id,
           profileId: ctx.profile.id,
@@ -1590,7 +1688,7 @@ function createApp() {
         return;
       }
       const careId = Number(req.params["id"]);
-      const existingRows = await db.select().from(careActivities).where(and3(eq5(careActivities.id, careId), eq5(careActivities.childId, ctx.child.id))).limit(1);
+      const existingRows = await db.select().from(careActivities).where(and3(eq4(careActivities.id, careId), eq4(careActivities.childId, ctx.child.id))).limit(1);
       if (existingRows.length === 0) {
         res.status(404).json({ error: "Curaci\xF3n no encontrada." });
         return;
@@ -1606,7 +1704,7 @@ function createApp() {
         startDate: nextStart,
         nextDueDate: nextDue,
         reminderTime: reminderTime && /^\d{2}:\d{2}$/.test(reminderTime) ? reminderTime : existing.reminderTime
-      }).where(eq5(careActivities.id, careId));
+      }).where(eq4(careActivities.id, careId));
       await db.insert(auditLogs).values({
         familyGroupId: ctx.familyGroup.id,
         profileId: ctx.profile.id,
@@ -1643,7 +1741,7 @@ function createApp() {
       }
       let validCareLogId = null;
       if (careLogId) {
-        const careRows = await db.select({ id: careLogs.id }).from(careLogs).innerJoin(careActivities, eq5(careLogs.careActivityId, careActivities.id)).where(and3(eq5(careLogs.id, careLogId), eq5(careActivities.childId, ctx.child.id))).limit(1);
+        const careRows = await db.select({ id: careLogs.id }).from(careLogs).innerJoin(careActivities, eq4(careLogs.careActivityId, careActivities.id)).where(and3(eq4(careLogs.id, careLogId), eq4(careActivities.childId, ctx.child.id))).limit(1);
         if (careRows.length > 0) {
           validCareLogId = careRows[0].id;
         }
@@ -1697,7 +1795,7 @@ function createApp() {
         mimeType: woundPhotos.mimeType,
         imageDataBase64: woundPhotos.imageDataBase64,
         familyGroupId: children.familyGroupId
-      }).from(woundPhotos).innerJoin(children, eq5(woundPhotos.childId, children.id)).where(and3(eq5(woundPhotos.id, photoId), eq5(children.familyGroupId, fg))).limit(1);
+      }).from(woundPhotos).innerJoin(children, eq4(woundPhotos.childId, children.id)).where(and3(eq4(woundPhotos.id, photoId), eq4(children.familyGroupId, fg))).limit(1);
       if (rows.length === 0) {
         res.status(404).send("Fotograf\xEDa no encontrada");
         return;
@@ -1727,8 +1825,8 @@ function createApp() {
       if (parentAuditId) {
         const parentRows = await db.select({ id: auditLogs.id }).from(auditLogs).where(
           and3(
-            eq5(auditLogs.id, parentAuditId),
-            eq5(auditLogs.familyGroupId, ctx.familyGroup.id)
+            eq4(auditLogs.id, parentAuditId),
+            eq4(auditLogs.familyGroupId, ctx.familyGroup.id)
           )
         ).limit(1);
         if (parentRows.length > 0) {
@@ -1775,29 +1873,29 @@ function createApp() {
           await tx.update(familyGroups).set({
             timezone,
             ...childName?.trim() ? { name: `Cuidado de ${childName.trim()}` } : {}
-          }).where(eq5(familyGroups.id, ctx.familyGroup.id));
+          }).where(eq4(familyGroups.id, ctx.familyGroup.id));
         } else if (childName?.trim()) {
-          await tx.update(familyGroups).set({ name: `Cuidado de ${childName.trim()}` }).where(eq5(familyGroups.id, ctx.familyGroup.id));
+          await tx.update(familyGroups).set({ name: `Cuidado de ${childName.trim()}` }).where(eq4(familyGroups.id, ctx.familyGroup.id));
         }
         if (childName?.trim() || treatmentStartDate && /^\d{4}-\d{2}-\d{2}$/.test(treatmentStartDate)) {
           await tx.update(children).set({
             ...childName?.trim() ? { name: childName.trim() } : {},
             ...treatmentStartDate && /^\d{4}-\d{2}-\d{2}$/.test(treatmentStartDate) ? { treatmentStartDate } : {}
-          }).where(eq5(children.id, ctx.child.id));
+          }).where(eq4(children.id, ctx.child.id));
         }
         if (displayName?.trim() || role) {
           const nextRole = role === "papa" || role === "mama" ? role : ctx.member.role;
           await tx.update(familyMembers).set({
             ...displayName?.trim() ? { displayName: displayName.trim() } : {},
             role: nextRole
-          }).where(eq5(familyMembers.id, ctx.member.id));
+          }).where(eq4(familyMembers.id, ctx.member.id));
         }
         if (notifyEnabled !== void 0 || followupMinutes !== void 0 || displayName?.trim()) {
           await tx.update(profiles).set({
             ...notifyEnabled !== void 0 ? { notifyEnabled: Boolean(notifyEnabled) } : {},
             ...followupMinutes !== void 0 ? { followupMinutes: Math.max(5, Math.min(60, Number(followupMinutes) || 20)) } : {},
             ...displayName?.trim() ? { fullName: displayName.trim() } : {}
-          }).where(eq5(profiles.id, ctx.profile.id));
+          }).where(eq4(profiles.id, ctx.profile.id));
         }
         await tx.insert(auditLogs).values({
           familyGroupId: ctx.familyGroup.id,
@@ -1843,7 +1941,7 @@ function createApp() {
           active: true
         }
       });
-      await db.update(profiles).set({ notifyEnabled: true }).where(eq5(profiles.id, ctx.profile.id));
+      await db.update(profiles).set({ notifyEnabled: true }).where(eq4(profiles.id, ctx.profile.id));
       res.json({ subscribed: true });
     } catch (error) {
       console.error("Error in POST /api/push/subscribe:", error);
@@ -1857,8 +1955,8 @@ function createApp() {
         res.status(404).json({ error: "Perfil no encontrado." });
         return;
       }
-      await db.update(notificationSubscriptions).set({ active: false }).where(eq5(notificationSubscriptions.profileId, ctx.profile.id));
-      await db.update(profiles).set({ notifyEnabled: false }).where(eq5(profiles.id, ctx.profile.id));
+      await db.update(notificationSubscriptions).set({ active: false }).where(eq4(notificationSubscriptions.profileId, ctx.profile.id));
+      await db.update(profiles).set({ notifyEnabled: false }).where(eq4(profiles.id, ctx.profile.id));
       res.json({ subscribed: false });
     } catch (error) {
       console.error("Error in POST /api/push/unsubscribe:", error);
@@ -1891,12 +1989,35 @@ function createApp() {
       res.status(500).json({ error: "No se pudo enviar la notificaci\xF3n de prueba." });
     }
   });
+  app2.use((err, _req, res, _next) => {
+    console.error("Unhandled Express error:", err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: "Error interno en el servidor." });
+  });
   return app2;
 }
 
 // src/server/vercel-entry.ts
-var app = createApp();
-var vercel_entry_default = app;
+var app = null;
+function handler(req, res) {
+  try {
+    if (!app) {
+      app = createApp();
+    }
+    return app(req, res);
+  } catch (err) {
+    console.error("Vercel serverless handler error:", err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(
+        JSON.stringify({
+          error: err instanceof Error ? `Error al iniciar el servidor: ${err.message}` : "Error al iniciar el servidor."
+        })
+      );
+    }
+  }
+}
 export {
-  vercel_entry_default as default
+  handler as default
 };

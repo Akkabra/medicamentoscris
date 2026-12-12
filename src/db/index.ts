@@ -20,15 +20,30 @@ export const createPool = () => {
         connectionTimeoutMillis: 15000,
       });
     } else {
-      global._postgresPool = new Pool({
-        host: process.env['POSTGRES_HOST'] || process.env['PGHOST'],
-        user: process.env['POSTGRES_USER'] || process.env['PGUSER'],
-        password: process.env['POSTGRES_PASSWORD'] || process.env['PGPASSWORD'],
-        database: process.env['POSTGRES_DATABASE'] || process.env['PGDATABASE'],
-        ssl: { rejectUnauthorized: false },
-        max: 5,
-        connectionTimeoutMillis: 15000,
-      });
+      const host = process.env['POSTGRES_HOST'] || process.env['PGHOST'];
+      const connectionString =
+        process.env['POSTGRES_URL'] ||
+        process.env['POSTGRES_PRISMA_URL'] ||
+        process.env['DATABASE_URL'];
+
+      global._postgresPool = new Pool(
+        host
+          ? {
+              host,
+              user: process.env['POSTGRES_USER'] || process.env['PGUSER'],
+              password: process.env['POSTGRES_PASSWORD'] || process.env['PGPASSWORD'],
+              database: process.env['POSTGRES_DATABASE'] || process.env['PGDATABASE'],
+              ssl: { rejectUnauthorized: false },
+              max: 5,
+              connectionTimeoutMillis: 15000,
+            }
+          : {
+              connectionString,
+              ssl: { rejectUnauthorized: false },
+              max: 5,
+              connectionTimeoutMillis: 15000,
+            },
+      );
     }
 
     global._postgresPool.on('error', (err) => {

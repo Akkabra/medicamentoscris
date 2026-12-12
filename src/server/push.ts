@@ -1,5 +1,4 @@
-import * as webPush from 'web-push';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   careActivities,
@@ -102,6 +101,7 @@ export async function sendWebPushToProfile(
       ),
     );
 
+  const webPush = await import('web-push');
   const vapid = await getVapidKeys();
   webPush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
 
@@ -111,7 +111,7 @@ export async function sendWebPushToProfile(
   for (const sub of subs) {
     try {
       await webPush.sendNotification(
-        sub.subscriptionData as webPush.PushSubscription,
+        sub.subscriptionData as { endpoint: string; keys: { p256dh: string; auth: string } },
         JSON.stringify(payload),
       );
       sentCount += 1;

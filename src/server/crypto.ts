@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import * as webPush from 'web-push';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { systemKeys } from '../db/schema.ts';
@@ -113,6 +112,7 @@ export async function getVapidKeys(): Promise<{
     return parsed;
   }
 
+  const webPush = await import('web-push');
   const generated = webPush.generateVAPIDKeys();
   const bundle = {
     publicKey: generated.publicKey,

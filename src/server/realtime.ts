@@ -1,20 +1,17 @@
 import type { Server as HttpServer } from 'http';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer } from 'ws';
 import { eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { familyMembers, profiles } from '../db/schema.ts';
+import {
+  broadcastToFamily,
+  familyRooms,
+  getOnlineCaregivers,
+  type ClientMeta,
+} from './realtime-hub.ts';
 
-interface ClientMeta {
-  ws: WebSocket;
-  uid: string;
-  profileId: number;
-  familyGroupId: number;
-  displayName: string;
-  role: string;
-}
-
-const familyRooms = new Map<number, Set<ClientMeta>>();
+export { broadcastToFamily, getOnlineCaregivers };
 
 export function initRealtimeServer(httpServer: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
@@ -65,7 +62,6 @@ export function initRealtimeServer(httpServer: HttpServer): WebSocketServer {
 
           const member = memberRows[0];
 
-          // Remove any previous registration for this socket
           if (clientMeta) {
             familyRooms.get(clientMeta.familyGroupId)?.delete(clientMeta);
           }
@@ -122,41 +118,4 @@ export function initRealtimeServer(httpServer: HttpServer): WebSocketServer {
   });
 
   return wss;
-}
-
-export function getOnlineCaregivers(
-  familyGroupId: number,
-): Array<{ profileId: number; displayName: string; role: string }> {
-  const room = familyRooms.get(familyGroupId);
-  if (!room) return [];
-  const seen = new Map<number, { profileId: number; displayName: string; role: string }>();
-  for (const client of room) {
-    if (client.ws.readyState === WebSocket.OPEN) {
-      seen.set(client.profileId, {
-        profileId: client.profileId,
-        displayName: client.displayName,
-        role: client.role,
-      });
-    }
-  }
-  return Array.from(seen.values());
-}
-
-export function broadcastToFamily(
-  familyGroupId: number,
-  eventType: string,
-  payload: Record<string, unknown> = {},
-): void {
-  const room = familyRooms.get(familyGroupId);
-  if (!room) return;
-  const serialized = JSON.stringify({
-    type: eventType,
-    payload,
-    timestamp: new Date().toISOString(),
-  });
-  for (const client of room) {
-    if (client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(serialized);
-    }
-  }
 }
