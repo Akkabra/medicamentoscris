@@ -194,7 +194,7 @@ export async function cancelPendingRemindersForDose(
   }
 }
 
-async function runSchedulerTick(): Promise<void> {
+export async function runReminderTick(): Promise<void> {
   try {
     const now = new Date();
     const groups = await db.select().from(familyGroups);
@@ -333,6 +333,6 @@ export function startReminderScheduler(): void {
   schedulerStarted = true;
   // Run every 60 seconds once server is listening
   setInterval(() => {
-    void runSchedulerTick();
+    void runReminderTick();
   }, 60000);
 }

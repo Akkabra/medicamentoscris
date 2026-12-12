@@ -22,7 +22,31 @@ export function useFamilyRealtime(
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
+    let fallbackPollTimer: number | null = null;
     let attempt = 0;
+
+    const startFallbackPoll = () => {
+      if (fallbackPollTimer) return;
+      fallbackPollTimer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          onSyncRef.current();
+        }
+      }, 15000);
+    };
+
+    const stopFallbackPoll = () => {
+      if (fallbackPollTimer) {
+        clearInterval(fallbackPollTimer);
+        fallbackPollTimer = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        onSyncRef.current();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const connect = async () => {
       if (closedByCleanup) return;
@@ -53,6 +77,7 @@ export function useFamilyRealtime(
             };
             if (msg.type === 'auth:ok') {
               setWsConnected(true);
+              stopFallbackPoll();
               if (msg.onlineCaregivers) setOnlineCaregivers(msg.onlineCaregivers);
             } else if (msg.type === 'presence:update') {
               if (msg.payload?.onlineCaregivers) {
@@ -68,12 +93,13 @@ export function useFamilyRealtime(
 
         ws.onclose = () => {
           setWsConnected(false);
+          startFallbackPoll();
           if (pingTimer) {
             clearInterval(pingTimer);
             pingTimer = null;
           }
-          if (!closedByCleanup) {
-            const delay = Math.min(15000, 1500 * Math.pow(1.6, attempt));
+          if (!closedByCleanup && attempt < 4) {
+            const delay = Math.min(20000, 2000 * Math.pow(1.8, attempt));
             attempt += 1;
             reconnectTimer = window.setTimeout(() => {
               void connect();
@@ -82,6 +108,7 @@ export function useFamilyRealtime(
         };
       } catch {
         setWsConnected(false);
+        startFallbackPoll();
       }
     };
 
@@ -89,8 +116,10 @@ export function useFamilyRealtime(
 
     return () => {
       closedByCleanup = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pingTimer) clearInterval(pingTimer);
+      stopFallbackPoll();
       if (ws) ws.close();
     };
   }, [enabled, isOnline]);
